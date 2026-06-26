@@ -1,0 +1,290 @@
+#!/usr/bin/env python3
+"""
+Deep traffic-flow resolver.
+Unpacks obfuscated JS and correctly follows /dl endpoints to extract .m3u8 URLs.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import html
+import json
+import re
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+DEFAULT_TEST_URL = "https://www.2embed.stream/embed/movie/tt29552248"
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36"
+)
+MEDIA_RE = re.compile(r"https?://[^\s\"'<>\\]+?(?:\.m3u8|\.mpd|\.mp4|/video\.m3u8)(?:[^\s\"'<>\\]*)?", re.I)
+URL_RE = re.compile(r"https?://[^\s\"'<>\\)]+", re.I)
+
+
+def add_unique(items: List[Any], item: Any) -> None:
+    if item not in items:
+        items.append(item)
+
+
+def base_n_to_int(value: str, base: int) -> int:
+    alphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    result = 0
+    for char in value:
+        digit = alphabet.find(char)
+        if digit < 0 or digit >= base:
+            raise ValueError(f"invalid base-{base} digit: {char}")
+        result = result * base + digit
+    return result
+
+
+def normalize_url(url: str, base: str) -> str:
+    url = html.unescape(url.strip())
+    if url.startswith("//"):
+        scheme = urllib.parse.urlsplit(base).scheme or "https"
+        return f"{scheme}:{url}"
+    return urllib.parse.urljoin(base, url)
+
+
+def extract_media_urls(text: str, base: str = "") -> List[str]:
+    found: List[str] = []
+    for match in MEDIA_RE.findall(text or ""):
+        add_unique(found, html.unescape(match).rstrip(".,;"))
+    for rel in re.findall(r"""["']([^"']+\.(?:m3u8|mpd|mp4)(?:\?[^"']*)?)["']""", text or "", re.I):
+        add_unique(found, normalize_url(rel, base))
+    return found
+
+
+def extract_iframes(text: str, base: str) -> List[str]:
+    found: List[str] = []
+    for match in re.findall(r"""<iframe\b[^>]*(?:src|data-src)\s*=\s*["']([^"']+)["']""", text or "", re.I):
+        add_unique(found, normalize_url(match, base))
+    return found
+
+
+def unpack_dean_edwards(source: str) -> List[str]:
+    scripts: List[str] = []
+    pattern = re.compile(
+        r"eval\(function\(p,a,c,k,e,d\).*?\(\s*'(?P<p>(?:\\.|[^'])*)'\s*,\s*(?P<a>\d+)\s*,\s*(?P<c>\d+)\s*,\s*'(?P<k>(?:\\.|[^'])*)'\.split\('\|'\)",
+        re.S,
+    )
+    for match in pattern.finditer(source or ""):
+        try:
+            payload = bytes(match.group("p"), "utf-8").decode("unicode_escape")
+            radix = int(match.group("a"))
+            count = int(match.group("c"))
+            words = bytes(match.group("k"), "utf-8").decode("unicode_escape").split("|")
+            if len(words) < count:
+                words.extend([""] * (count - len(words)))
+
+            def replace_token(token_match: re.Match[str]) -> str:
+                token = token_match.group(0)
+                try:
+                    index = base_n_to_int(token, radix)
+                except ValueError:
+                    return token
+                if 0 <= index < len(words) and words[index]:
+                    return words[index]
+                return token
+
+            scripts.append(re.sub(r"\b\w+\b", replace_token, payload))
+        except Exception:
+            continue
+    return scripts
+
+
+def extract_double_base64_scripts(text: str) -> List[str]:
+    decoded: List[str] = []
+    for raw in re.findall(r"""<script[^>]+type=["']text/plain["'][^>]*>([A-Za-z0-9+/=\s]+)</script>""", text or "", re.I):
+        blob = "".join(raw.split())
+        for _ in range(2):
+            try:
+                blob = base64.b64decode(blob).decode("utf-8", errors="replace")
+            except Exception:
+                break
+        if blob and len(blob) > 20:
+            decoded.append(blob)
+    return decoded
+
+
+@dataclass
+class ResolveResult:
+    media_urls: List[str] = field(default_factory=list)
+    iframe_urls: List[str] = field(default_factory=list)
+    embed_urls: List[str] = field(default_factory=list)
+
+    def as_dict(self) -> Dict[str, Any]:
+        return {
+            "media_urls": self.media_urls,
+            "iframe_urls": self.iframe_urls,
+            "embed_urls": self.embed_urls,
+        }
+
+
+class Fetcher:
+    def __init__(self, timeout: int = 15):
+        self.timeout = timeout
+        self.cookiejar: Dict[str, str] = {}
+
+    def headers(self, referer: Optional[str] = None) -> Dict[str, str]:
+        headers = {
+            "User-Agent": USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+        if referer:
+            headers["Referer"] = referer
+        if self.cookiejar:
+            headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in self.cookiejar.items())
+        return headers
+
+    def request(self, url: str, referer: Optional[str] = None) -> Tuple[int, str, str]:
+        req = urllib.request.Request(url, headers=self.headers(referer))
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                for raw in resp.headers.get_all("Set-Cookie", []):
+                    pair = raw.split(";", 1)[0]
+                    if "=" in pair:
+                        name, value = pair.split("=", 1)
+                        if name and value:
+                            self.cookiejar[name] = value
+                charset = resp.headers.get_content_charset() or "utf-8"
+                return resp.status, resp.geturl(), resp.read().decode(charset, errors="replace")
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.geturl(), exc.read().decode("utf-8", errors="replace")
+
+
+class Resolver:
+    def __init__(self, timeout: int = 20):
+        self.fetcher = Fetcher(timeout)
+
+    def resolve(self, input_url: str) -> ResolveResult:
+        result = ResolveResult()
+        try:
+            self._raw_resolve(input_url, result)
+        except Exception:
+            pass
+        return result
+
+    def _raw_resolve(self, input_url: str, result: ResolveResult) -> None:
+        queue: List[Tuple[str, Optional[str]]] = [(input_url, None)]
+        seen: Set[str] = set()
+        
+        # Inject standard 2embed bypasses initially
+        parsed = urllib.parse.urlsplit(input_url)
+        imdb_id = re.search(r"/(?:embed/)?(?:movie|tv)/(?P<id>tt\d+)", parsed.path)
+        if imdb_id and "2embed" in input_url:
+            qid = urllib.parse.quote(imdb_id.group("id"))
+            queue.append((f"https://www.2embed.stream/2embed.php?id={qid}", input_url))
+            queue.append((f"https://2embed.stream/embed/movie/main_video.php?id={qid}", input_url))
+
+        # Max limit of 35 ensures we get deep enough without hanging
+        while queue and len(seen) < 35:
+            url, referer = queue.pop(0)
+            if url in seen:
+                continue
+            seen.add(url)
+            
+            try:
+                status, final_url, text = self.fetcher.request(url, referer=referer)
+            except Exception:
+                continue
+
+            host = urllib.parse.urlsplit(final_url).netloc.lower()
+
+            # 1. Base media extraction
+            for media in extract_media_urls(text, final_url):
+                add_unique(result.media_urls, media)
+            
+            # 2. Iframe following
+            for iframe in extract_iframes(text, final_url):
+                add_unique(result.iframe_urls, iframe)
+                if self._should_follow(iframe):
+                    queue.append((iframe, final_url))
+
+            # 3. Vidcore specific unpacking
+            if "vidcore.net" in host:
+                for media in extract_media_urls(text, final_url):
+                    add_unique(result.media_urls, media)
+
+            # 4. XFileSharing (Vibuxer/Hanerix/etc) Unpacking
+            if self._looks_xfilesharing(final_url, text):
+                self._parse_xfilesharing(final_url, text, result, queue, seen)
+
+    def _should_follow(self, url: str) -> bool:
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme not in ("http", "https") or "{" in url:
+            return False
+        host_path = parsed.netloc.lower() + parsed.path.lower()
+        
+        # Whitelist the domains we need to follow to prevent garbage parsing
+        if bool(re.search(r"2embed\.stream|vibuxer\.com|hanerix\.com|callistanise\.com|dhcplay\.com|vidcore\.net", host_path, re.I)):
+            return True
+        # Explicitly allow the /dl links that trigger the m3u8 payload
+        if "/dl" in host_path or "op=view" in url:
+            return True
+        return False
+
+    def _looks_xfilesharing(self, url: str, text: str) -> bool:
+        return bool(re.search(r"vibuxer|hanerix|callistanise|dhcplay", url, re.I) or "file_code" in text)
+
+    def _parse_xfilesharing(self, url: str, text: str, result: ResolveResult, queue: list, seen: set) -> None:
+        joined_scripts = "\n".join([text] + unpack_dean_edwards(text) + extract_double_base64_scripts(text))
+        
+        # Dig for m3u8s in unpacked scripts
+        for media in extract_media_urls(joined_scripts, url):
+            add_unique(result.media_urls, media)
+
+        # Find bridging file codes
+        file_match = re.search(r"file_code['\"]?\s*[:=]\s*['\"]([^'\"]+)", joined_scripts)
+        if not file_match:
+            file_match = re.search(r"/(?:embed|e)/([A-Za-z0-9_-]+)", url)
+            
+        hash_match = re.search(r"(?:hash|file_real)['\"]?\s*[:=]\s*['\"]([A-Za-z0-9_.:-]{20,})", joined_scripts)
+        
+        if file_match and file_match.group(1) != "p-equiv":
+            file_code = file_match.group(1)
+            poster = urllib.parse.urlencode({"poster": "https://2embed.stream/assets/images/no-bg.png"})
+            
+            # Reconstruct and queue the mirror bridges
+            for b_host in ["vibuxer.com", "hanerix.com"]:
+                bridge = f"https://{b_host}/e/{urllib.parse.quote(file_code)}?{poster}"
+                add_unique(result.iframe_urls, bridge)
+                if bridge not in seen:
+                    queue.append((bridge, url))
+
+            # CRITICAL FIX: Generate the /dl?op=view endpoint that actually serves the m3u8 stream
+            if hash_match:
+                hash_val = hash_match.group(1)
+                parsed = urllib.parse.urlsplit(url)
+                params = {
+                    "op": "view",
+                    "file_code": file_code,
+                    "hash": hash_val,
+                    "embed": "1",
+                    "referer": parsed.netloc,
+                    "adb": "1",
+                    "hls4": "1"
+                }
+                dl_url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, "/dl", urllib.parse.urlencode(params), ""))
+                if dl_url not in seen:
+                    queue.append((dl_url, url))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Extract ONLY media streaming URLs")
+    parser.add_argument("url", nargs="?", default=DEFAULT_TEST_URL, help="Input embed URL to resolve.")
+    args = parser.parse_args()
+
+    resolver = Resolver()
+    result = resolver.resolve(args.url)
+    
+    print(json.dumps(result.as_dict(), indent=2, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
